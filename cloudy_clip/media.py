@@ -1346,7 +1346,9 @@ def _assemble(base: str, banner: str, banner_info: dict, out: str, base_dur: flo
     graph.append(f"[vc]ass='{_ffmpeg_filter_path(ass_path)}',format=yuv420p[v]")
     hook_len = hook[1] if hook else 0.0
     total = hook_len + base_dur + len(positions) * ad_dur
-    audio_out = '[ac]'
+    # the clip's own sound fades out over the last moment instead of stopping dead
+    graph.append(f'[ac]afade=t=out:st={max(0.0, total - END_FADE):.3f}:d={END_FADE:.3f}[acf]')
+    audio_out = '[acf]'
     if music and music.get('path') and float(music.get('volume', 0)) > 0:
         windows = [(hook_len + p + i * ad_dur, hook_len + p + (i + 1) * ad_dur) for i, p in enumerate(positions)]
         m = add_input('-stream_loop', '-1', '-i', music['path'])
@@ -1355,7 +1357,7 @@ def _assemble(base: str, banner: str, banner_info: dict, out: str, base_dur: flo
                      f"volume='{music_gain_expression(float(music['volume']), windows)}':eval=frame,"
                      f'afade=t=in:d=0.5,afade=t=out:st={max(0.0, total - 1.5):.3f}:d=1.5[mus]')
         # Music sits under the original sound; the limiter only catches rare peaks, it does not change the level.
-        graph.append('[ac][mus]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:level=0[am]')
+        graph.append('[acf][mus]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:level=0[am]')
         audio_out = '[am]'
     _encode([ffmpeg_path(), '-y', *args, '-filter_complex', ';'.join(graph), '-map', '[v]', '-map', audio_out],
             ['-r', str(FPS), '-c:a', 'aac', '-b:a', '256k', '-ar', str(SAMPLE_RATE), '-ac', '2', '-movflags', '+faststart', out], 18,
@@ -1367,6 +1369,17 @@ def _assemble(base: str, banner: str, banner_info: dict, out: str, base_dur: flo
 
 
 HOOK_MAX = 4.5
+END_TAIL = 1.0    # seconds of picture kept after the last phrase, so a clip does not stop on the last word
+END_FADE = 0.6    # the sound fades out over the clip's last moment
+
+
+def end_with_tail(words: list[dict], start: float, end: float, source_duration: float, tail: float = END_TAIL) -> float:
+    """Clip end moved to ~1 s after its last word — but never into the next phrase or past the video."""
+    inside = [float(w['end']) for w in words if float(w['end']) > start and float(w['start']) < end]
+    last = max(inside) if inside else end
+    later = [float(w['start']) for w in words if float(w['start']) >= last + 0.05]
+    limit = min([source_duration - 0.05] + [min(later) - 0.25] if later else [source_duration - 0.05])
+    return round(max(end, min(last + tail, limit)), 3)
 MUSIC_FADE = 0.8  # seconds the music takes to fade out before an ad break and back in after it
 
 
@@ -1393,6 +1406,7 @@ def render_clip(source: str, banner: str, clip: dict, words: list[dict], output:
     report = lambda f: outer(w_ai + (1 - w_ai - w_rife) * f)
     start, end = float(clip['start']), float(clip['end'])
     info = probe(source)
+    end = end_with_tail(words, start, end, info['duration'])
     banner_info = probe(banner) if banner else None   # no banner: the clip is made without ad breaks
     speed = max(1.0, min(1.3, float(speed)))
     with tempfile.TemporaryDirectory(prefix='cloudy_') as td:

@@ -6,11 +6,9 @@ from PySide6.QtGui import QDesktopServices, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QLineEdit, QFileDialog, QProgressBar, QListWidget, QListWidgetItem, QMessageBox,
     QTabWidget, QFormLayout, QComboBox, QGroupBox, QTextEdit, QSplitter, QCheckBox, QSpinBox, QFontComboBox,
-    QScrollArea, QFrame, QSystemTrayIcon, QStyle, QProgressDialog, QSlider, QTableWidget, QTableWidgetItem,
-    QHeaderView, QAbstractItemView, QSizePolicy)
+    QScrollArea, QFrame, QSystemTrayIcon, QStyle, QProgressDialog, QSlider, QSizePolicy)
 from .pipeline import AnalyzeWorker, RenderWorker, output_dir_for, data_dir_for
-from .media import (SPEAKER_ASPECTS, ffmpeg_available, probe, render_preview_frame, build_sentences, which, NO_WINDOW,
-                    SUB_PRESETS, SUB_POSITIONS, ACTIVE_COLORS)
+from .media import (SPEAKER_ASPECTS, ffmpeg_available, probe, render_preview_frame, SUB_PRESETS, SUB_POSITIONS, ACTIVE_COLORS)
 from .widgets import (Switch, NavStack, DropZone, SourceCard, Stepper, Segmented, ThumbWorker, svg_icon,
                       placeholder_thumb, rounded)
 from .updater import (APP_VERSION, DEFAULT_OWNER, DEFAULT_REPO, check_release, download_and_stage, is_newer,
@@ -177,124 +175,42 @@ def _parse_time(text: str) -> float | None:
 
 
 class CaptionEditor(QWidget):
-    """Edit the subtitles of one moment before montage: fix text, add missing lines, delete wrong ones.
-
-    Edits replace the transcript words inside the moment, so captions, hook search and pause cutting
-    all use the corrected text. Word timings inside a line are spread by word length.
-    """
+    """Subtitles of the selected moment on the «Моменты» page: a read-only list and a button that opens the editor."""
 
     def __init__(self, window):
-        super().__init__(); self.win = window; self.clip = None; self._filling = False; self._player = None
-        v = QVBoxLayout(self); v.setContentsMargins(0, 0, 0, 0)
-        hint = QLabel('Двойной щелчок по тексту — исправить. Время можно поправить в первых двух столбцах.')
-        hint.setObjectName('muted'); hint.setWordWrap(True); v.addWidget(hint)
-        self.table = QTableWidget(0, 3); self.table.setHorizontalHeaderLabels(['Начало', 'Конец', 'Текст'])
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.setColumnWidth(0, 80); self.table.setColumnWidth(1, 80)
-        self.table.verticalHeader().setVisible(False); self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection); self.table.setWordWrap(True)
-        self.table.itemChanged.connect(self._on_changed); self.table.currentCellChanged.connect(self._on_row)
-        v.addWidget(self.table, 1)
-        row = QHBoxLayout()
-        b = QPushButton('▶ Прослушать'); b.clicked.connect(self.listen); row.addWidget(b)
-        b = QPushButton('+ Строка здесь'); b.setToolTip('Добавить строку в момент, на котором стоит ползунок превью'); b.clicked.connect(self.add_row); row.addWidget(b)
-        b = QPushButton('Удалить строку'); b.clicked.connect(self.delete_row); row.addWidget(b)
-        row.addStretch(); v.addLayout(row)
-        self._apply_timer = QTimer(self); self._apply_timer.setSingleShot(True); self._apply_timer.timeout.connect(self.apply)
+        super().__init__(); self.win = window; self.clip = None
+        v = QVBoxLayout(self); v.setContentsMargins(0, 6, 0, 0); v.setSpacing(8)
+        self.edit_btn = QPushButton('✎  Редактировать субтитры'); self.edit_btn.setObjectName('primary')
+        self.edit_btn.setMinimumHeight(38); self.edit_btn.clicked.connect(lambda: self.open_editor()); v.addWidget(self.edit_btn)
+        self.info = QLabel('Двойной щелчок по строке — открыть её в редакторе.'); self.info.setObjectName('muted'); self.info.setWordWrap(True)
+        v.addWidget(self.info)
+        self.list = QListWidget(); self.list.setWordWrap(True); self.list.setUniformItemSizes(False)
+        self.list.itemDoubleClicked.connect(lambda it: self.open_editor(self.list.row(it)))
+        v.addWidget(self.list, 1)
+        self._apply_timer = QTimer(self)   # kept for callers that flush pending edits; edits are saved by the editor itself
 
     def set_clip(self, clip: dict | None):
-        self.clip = clip; self._filling = True
-        self.table.setRowCount(0)
-        if clip and self.win.analysis:
-            words = [w for w in self.win.analysis['words'] if w['end'] > clip['start'] and w['start'] < clip['end']]
-            for s in build_sentences(words, max_pause=0.6, max_words=12):
-                self._append(s['start'], s['end'], s['text'])
-        self._filling = False
-
-    def _append(self, a: float, b: float, text: str, at: int | None = None):
-        r = self.table.rowCount() if at is None else at
-        self.table.insertRow(r)
-        for col, val in enumerate((_fmt_precise(a), _fmt_precise(b), text)):
-            self.table.setItem(r, col, QTableWidgetItem(val))
-        return r
-
-    def rows(self) -> list[tuple[float, float, str]]:
-        out = []
-        for r in range(self.table.rowCount()):
-            a = _parse_time(self.table.item(r, 0).text()); b = _parse_time(self.table.item(r, 1).text())
-            text = ' '.join(self.table.item(r, 2).text().split())
-            if a is not None and b is not None and b > a and text: out.append((a, b, text))
-        return sorted(out)
-
-    def _on_changed(self, item):
-        if self._filling: return
-        if item.column() < 2 and _parse_time(item.text()) is None:
-            item.setBackground(Qt.darkRed)
-        else:
-            item.setBackground(Qt.transparent)
-        self._apply_timer.start(400)
-
-    def _on_row(self, row, *_):
-        if row < 0 or not self.clip or self._filling: return
-        a = _parse_time(self.table.item(row, 0).text()) if self.table.item(row, 0) else None
-        if a is not None:
-            self.win.select_preview.set_source(self.win.analysis['source'], self.clip['start'], self.clip['end'],
-                                               self.win.analysis['words'], at=min(self.clip['end'], a + 0.15))
-
-    def add_row(self):
-        if not self.clip: return
-        t = self.win.select_preview.current_time() if self.win.select_preview.source else self.clip['start']
-        pos = 0
-        while pos < self.table.rowCount() and (_parse_time(self.table.item(pos, 0).text()) or 0) <= t: pos += 1
-        self._filling = True; r = self._append(t, min(self.clip['end'], t + 2.0), 'новая фраза', at=pos); self._filling = False
-        self.table.setCurrentCell(r, 2); self.table.editItem(self.table.item(r, 2))
-        self._apply_timer.start(400)
-
-    def delete_row(self):
-        r = self.table.currentRow()
-        if r >= 0: self.table.removeRow(r); self._apply_timer.start(10)
+        from .captions import lines_for
+        self.clip = clip; self.list.clear()
+        self.edit_btn.setEnabled(bool(clip and self.win.analysis))
+        if not clip or not self.win.analysis: return
+        lines = lines_for(self.win.analysis['words'], clip)
+        for ln in lines:
+            self.list.addItem(f"{_fmt(ln['a'])}   {ln['text']}")
+        self.info.setText(f'Строк: {len(lines)}. Двойной щелчок по строке — открыть её в редакторе.' if lines
+                          else 'В этом моменте субтитров нет. Откройте редактор, чтобы добавить их.')
 
     def apply(self):
-        """Replace the transcript words inside this moment with the edited lines."""
-        if not self.clip or not self.win.analysis: return
-        new_words = []
-        for a, b, text in self.rows():
-            tokens = text.split(); total = sum(len(t) + 1 for t in tokens); cur = a
-            for tok in tokens:
-                d = (b - a) * (len(tok) + 1) / total
-                new_words.append({'start': round(cur, 3), 'end': round(cur + d * 0.92, 3), 'word': ' ' + tok}); cur += d
-        words = self.win.analysis['words']
-        keep = [w for w in words if w['end'] <= self.clip['start'] or w['start'] >= self.clip['end']]
-        words[:] = sorted(keep + new_words, key=lambda w: w['start'])   # in place: preview and montage share this list
-        self.clip['transcript'] = ' '.join(t for _, _, t in self.rows())
-        self.win.captions_edited = True
-        self.win.select_preview.request()
+        pass
 
-    def listen(self):
-        r = self.table.currentRow()
-        if r < 0 or not self.win.analysis:
-            QMessageBox.information(self, 'Прослушать', 'Выберите строку в таблице.'); return
-        a = _parse_time(self.table.item(r, 0).text()); b = _parse_time(self.table.item(r, 1).text())
-        if a is None or b is None: return
-        src = self.win.analysis['source']
-        if self._player is not None:
-            try: self._player.kill()
-            except Exception: pass
-        ffplay = which('ffplay')
-        if ffplay:
-            import subprocess
-            self._player = subprocess.Popen([ffplay, '-nodisp', '-autoexit', '-loglevel', 'quiet', '-ss', f'{max(0.0, a - 0.2):.2f}',
-                                             '-t', f'{b - a + 0.5:.2f}', src], **NO_WINDOW)
-            return
-        try:
-            from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
-            if not hasattr(self, '_qt_player'):
-                self._qt_player = QMediaPlayer(self); self._qt_out = QAudioOutput(self); self._qt_player.setAudioOutput(self._qt_out)
-                self._qt_stop = QTimer(self); self._qt_stop.setSingleShot(True); self._qt_stop.timeout.connect(self._qt_player.stop)
-            self._qt_player.setSource(QUrl.fromLocalFile(src)); self._qt_player.setPosition(int(max(0.0, a - 0.2) * 1000))
-            self._qt_player.play(); self._qt_stop.start(int((b - a + 0.5) * 1000))
-        except Exception:
-            QMessageBox.information(self, 'Прослушать', 'Не найден ffplay (входит в FFmpeg) — прослушивание недоступно.')
+    def open_editor(self, line: int = 0):
+        if not self.clip or not self.win.analysis: return
+        from .captions import CaptionDialog
+        dlg = CaptionDialog(self.win, self.clip, PreviewPane, focus_line=max(0, line))
+        if dlg.exec():
+            self.set_clip(self.clip)
+            self.win.select_preview.set_source(self.win.analysis['source'], self.clip['start'], self.clip['end'],
+                                               self.win.analysis['words'], at=self.win.select_preview.current_time())
 
 
 class PreviewPane(QWidget):
@@ -318,6 +234,7 @@ class PreviewPane(QWidget):
         self.speaker = Switch('По говорящему'); self.speaker.setToolTip('Показать, куда программа повернёт кадр, если найдёт лицо. Считается несколько секунд.')
         self.speaker.toggled.connect(lambda _: self.request())
         self.speaker.toggled.connect(lambda on: self.win.sync_preview_speaker(on, self))
+        self.speaker_option = speaker_option
         if speaker_option: v.addWidget(self.speaker)
         self.note = QLabel(''); self.note.setObjectName('muted'); self.note.setWordWrap(True); self.note.setFixedWidth(252); v.addWidget(self.note)
         v.addStretch()
@@ -375,7 +292,7 @@ class PreviewPane(QWidget):
         pm = QPixmap(path)
         if not pm.isNull():
             self.image.setPixmap(pm.scaled(self.image.width() - 4, self.image.height() - 4, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        if not note and (self.win.speaker_crop.isChecked() or self.win.soft_follow.isChecked()):
+        if not note and self.speaker_option and (self.win.speaker_crop.isChecked() or self.win.soft_follow.isChecked()):
             note = ('Кадр по центру. В ролике кадр подстроится под лицо, если программа его найдёт — '
                     'включите «По говорящему», чтобы увидеть.')
         self.note.setText(note); self._finish()

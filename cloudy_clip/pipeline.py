@@ -2,7 +2,7 @@ from __future__ import annotations
 import json, os, time, traceback
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal, Slot
-from .media import (Cancelled, probe, transcribe, ai_select, ai_metadata, render_clip, safe_name, scan_render_quality,
+from .media import (Cancelled, END_TAIL, probe, transcribe, ai_select, ai_metadata, render_clip, safe_name, scan_render_quality,
                     set_encoder, analyze_scenes, HOOK_MAX)
 from .speaker import analyze_active_speaker, soft_follow_keyframes
 
@@ -45,7 +45,7 @@ def next_clip_number(out_dir: str | Path) -> int:
 
 def target_max_seconds(ad_duration: float, hook: bool) -> int:
     # Final clip = [hook] + speech + ad breaks ≤ 150 s (two breaks for clips ≥ 2:00).
-    return int(150 - 2 * ad_duration - (HOOK_MAX if hook else 0))
+    return int(150 - 2 * ad_duration - (HOOK_MAX if hook else 0) - END_TAIL)
 
 
 class Eta:
