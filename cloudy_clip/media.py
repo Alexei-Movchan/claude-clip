@@ -1278,18 +1278,43 @@ def _render_base(source: str, out: str, clip_start: float, clip_dur: float, keep
             sum(b - a for a, b in keep), progress)
 
 
-def _ad_positions(base_dur: float, ad_dur: float, count: int, word_times: list[tuple[float, float]],
+AD_MAX_SPEED = 1.1   # the banner may be sped up by at most 10 %
+
+
+def ad_targets(content_dur: float, ad_dur: float) -> list[float]:
+    """Where ad breaks start on the FINAL clip timeline (banners included).
+
+    Up to 1 minute: one banner in the middle. Longer: in the middle of every minute — 0:30, 1:30, 2:30 …
+    A break is placed only if the clip still goes on after it (a 2:30 clip gets 0:30 and 1:30, a 2:50 clip
+    gets 0:30, 1:30 and 2:30).
+    """
+    n = 1
+    for _ in range(10):
+        total = content_dur + n * ad_dur
+        if total <= 60.0:
+            return [max(0.0, total / 2 - ad_dur / 2)]
+        k = 0
+        while 30.0 + 60.0 * k + ad_dur + 2.0 <= total: k += 1
+        k = max(1, k)
+        if k == n: break
+        n = k
+    return [30.0 + 60.0 * i for i in range(n)]
+
+
+def _ad_positions(base_dur: float, ad_dur: float, word_times: list[tuple[float, float]],
                   hook_len: float = 0.0) -> list[float]:
-    """Ad break positions on the base timeline, moved into the nearest pause between words."""
-    total = hook_len + base_dur + count * ad_dur
-    out_targets = [total / 2 - ad_dur / 2] if count == 1 else [30.0, 90.0]
+    """Ad break positions on the base timeline, moved into a nearby pause so no phrase is interrupted."""
+    out_targets = ad_targets(hook_len + base_dur, ad_dur)
     targets = [t - hook_len - i * ad_dur for i, t in enumerate(out_targets)]
-    gaps = [((a_end + b_start) / 2) for (_, a_end), (b_start, _) in zip(word_times, word_times[1:]) if b_start - a_end >= 0.12]
+    gaps = []   # (position, gap length, ends a sentence)
+    for (_, a_end), (b_start, _) in zip(word_times, word_times[1:]):
+        if b_start - a_end >= 0.12: gaps.append(((a_end + b_start) / 2, b_start - a_end))
     result = []
     for target in targets:
-        target = min(max(target, 10.0), base_dur - 5.0)
-        near = [g for g in gaps if abs(g - target) <= 8 and 5 < g < base_dur - 3]
-        pos = min(near, key=lambda g: abs(g - target)) if near else target
+        target = min(max(target, 3.0), base_dur - 2.0)
+        near = [g for g in gaps if abs(g[0] - target) <= 8 and 2 < g[0] < base_dur - 1]
+        # «или около того»: the closest pause, but a clearly longer pause a little further away wins
+        pos = min(near, key=lambda g: abs(g[0] - target) - min(3.0, 4.0 * g[1]))[0] if near else target
         pos = _snap(pos)
         if result and pos <= result[-1] + 1: pos = _snap(result[-1] + 1)
         result.append(min(pos, _snap(base_dur - 1 / FPS)))
@@ -1333,8 +1358,8 @@ def _assemble(base: str, banner: str, banner_info: dict, out: str, base_dur: flo
             b = add_input('-i', banner)
             graph.append(
                 f'[{f}:v]scale={OUT_W}:{OUT_H},setsar=1,format=yuv420p[bg{idx}];'
-                f'[{b}:v]setpts=(PTS-STARTPTS)/{speed:.4f},fps={FPS},chromakey=0x00ff00:0.20:0.06,'
-                f'scale={sw}:{sh},format=yuva420p[kb{idx}];'
+                f'[{b}:v]setpts=(PTS-STARTPTS)/{speed:.4f},fps={FPS},'      # opaque: the banner may not be made transparent
+                f'scale={sw}:{sh}:flags=lanczos,setsar=1,format=yuv420p[kb{idx}];'
                 f'[bg{idx}][kb{idx}]overlay=(W-w)/2:(H-h)/2:eof_action=pass,trim=duration={ad_dur:.4f},'
                 f'setpts=PTS-STARTPTS,format=yuv420p[av{idx}]')
             if banner_info['has_audio']:
@@ -1366,7 +1391,7 @@ def _assemble(base: str, banner: str, banner_info: dict, out: str, base_dur: flo
             total, progress)
     area = (sw * sh) / (OUT_W * OUT_H)
     return {'visible_area_ratio': area, 'scaled_width': sw, 'scaled_height': sh, 'preserved_aspect_ratio': True,
-            'chroma_key_enabled': True, 'banner_audio_used': banner_info['has_audio'], 'source_audio_muted': True,
+            'banner_opaque': True, 'banner_audio_used': banner_info['has_audio'], 'source_audio_muted': True,
             'speed': speed, 'banner_starts_at_zero': True}
 
 
@@ -1410,7 +1435,7 @@ def render_clip(source: str, banner: str, clip: dict, words: list[dict], output:
     info = probe(source)
     end = end_with_tail(words, start, end, info['duration'])
     banner_info = probe(banner) if banner else None   # no banner: the clip is made without ad breaks
-    speed = max(1.0, min(1.3, float(speed)))
+    speed = max(1.0, min(AD_MAX_SPEED, float(speed)))
     with tempfile.TemporaryDirectory(prefix='cloudy_') as td:
         keep = plan_keep_ranges(words, start, end, scenes=opt.get('scenes'))
         mapper, base_dur = make_mapper(keep)
@@ -1471,8 +1496,8 @@ def render_clip(source: str, banner: str, clip: dict, words: list[dict], output:
 
         if banner_info:
             ad_dur = _snap(banner_info['duration'] / speed)
-            count = 1 if hook_len + base_dur + ad_dur < 120 else 2
-            positions = _ad_positions(base_dur, ad_dur, count, word_times, hook_len)
+            positions = _ad_positions(base_dur, ad_dur, word_times, hook_len)
+            count = len(positions)
         else:
             ad_dur, count, positions = 0.0, 0, []
 
@@ -1511,7 +1536,7 @@ def render_clip(source: str, banner: str, clip: dict, words: list[dict], output:
                 'banner_area_ratio': check['visible_area_ratio'] if banner_info else 0.0,
                 'banner_area_passed': check['visible_area_ratio'] >= 0.25 or not banner_info,
                 'aspect_ratio_preserved': True, 'banner_audio_replaces_source_audio': True,
-                'chroma_key_removed': True, 'removed_pause_seconds': round((end - start) - sum(b - a for a, b in keep), 2),
+                'banner_opaque': True, 'banner_expected': len(ad_targets(hook_len + base_dur, ad_dur)) if banner_info else 0, 'removed_pause_seconds': round((end - start) - sum(b - a for a, b in keep), 2),
                 'pause_trim_enabled': True, 'letterbox_enabled': not bool(crop_kf),
                 'speaker_tracking': bool(crop_kf), 'hook_seconds': round(hook_len, 2),
                 'punch_ins': [round(to_final(p), 2) for p in punches], 'encoder': encoder_name(),

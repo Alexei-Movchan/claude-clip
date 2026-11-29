@@ -349,7 +349,7 @@ def _fmt(t: float) -> str:
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle('Cloudy Clip Studio'); self.resize(1180, 820)
-        bundled_banner = resource_path('assets/cloudy_banner.mp4')
+        bundled_banner = resource_path('assets/banner.mp4')
         self.banner = str(bundled_banner) if bundled_banner.exists() else ''
         self.sources: list[str] = []
         self.results: list[dict] = []
@@ -485,6 +485,9 @@ class MainWindow(QMainWindow):
         bb = QPushButton('Выбрать'); bb.setObjectName('ghost'); bb.clicked.connect(self.pick_banner); br.addWidget(bb)
         bx = QPushButton('Без баннера'); bx.setObjectName('ghost'); bx.setToolTip('Делать ролики без рекламной вставки. Вернуть — кнопка «Выбрать».')
         bx.clicked.connect(lambda: self.use_banner.setChecked(False)); br.addWidget(bx); of.addRow('Рекламный баннер', br)
+        self.ad_text = QLineEdit(); self.ad_text.setPlaceholderText('Например: Подарки в Telegram 👇 @RubUP — пусто, если не нужен')
+        self.ad_text.setToolTip('Добавляется в конец описания каждого ролика с баннером. Перенос строки — символы \\n')
+        of.addRow('Текст рекламы в описании', self.ad_text)
         self.use_banner.toggled.connect(self._sync_banner_field); self._sync_banner_field()
         self.more.setMinimumHeight(360); self.more.hide(); lay.addWidget(self.more)
         self.more_btn.toggled.connect(lambda on: (self.more.setVisible(on), self.more_btn.setText(
@@ -715,7 +718,7 @@ class MainWindow(QMainWindow):
                 'subtitle_style': self.subtitle_style(),
                 'music_files': list(self.music_files) if self.music_on.isChecked() else [],
                 'music_volume': self.music_volume.value() / 100,
-                'ai_enhance': self.ai_page.options()}
+                'ai_enhance': self.ai_page.options(), 'ad_text': self.ad_text.text().replace('\\n', '\n').strip()}
 
     def load_settings(self):
         p = Path.home() / '.cloudy_clip_studio.json'
@@ -755,9 +758,12 @@ class MainWindow(QMainWindow):
         if isinstance(ui.get('music_volume'), int): self.music_volume.setValue(ui['music_volume'])
         self._set_music([f for f in ui.get('music_files') or [] if Path(f).exists()])
         self.ai_page.load(ui.get('ai') or {})
-        if ui.get('banner') and Path(ui['banner']).exists():
+        # the old bundled CLOUDY banner is retired: settings that point to it switch to the current one
+        if ui.get('banner') and Path(ui['banner']).exists() and Path(ui['banner']).name != 'cloudy_banner.mp4':
             self.banner = ui['banner']
         if 'use_banner' in ui: self.use_banner.setChecked(bool(ui['use_banner']))
+        # the CLOUDY VPN line belonged to the retired banner; a text the user typed himself is kept
+        self.ad_text.setText(ui.get('ad_text', ''))
         self._sync_banner_field()
         if 'preview_speaker' in ui:
             for pane in (self.design_preview, self.select_preview):
@@ -801,6 +807,7 @@ class MainWindow(QMainWindow):
                     'scene_analysis': self.scene_analysis.isChecked(),
                     'preview_speaker': self.design_preview.speaker.isChecked(),
                     'out_dir': self.out_edit.text().strip(), 'banner': self.banner, 'use_banner': self.use_banner.isChecked(),
+                    'ad_text': self.ad_text.text(),
                     'music_on': self.music_on.isChecked(), 'music_files': self.music_files,
                     'music_volume': self.music_volume.value(), 'ai': self.ai_page.options()}}
         # Write to a temp file and swap: a crash mid-write can never leave a broken settings file.

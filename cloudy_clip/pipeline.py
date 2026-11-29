@@ -6,7 +6,6 @@ from .media import (Cancelled, END_TAIL, probe, transcribe, ai_select, ai_metada
                     set_encoder, analyze_scenes, HOOK_MAX)
 from .speaker import analyze_active_speaker, soft_follow_keyframes
 
-AD_LINE = 'Лучший VPN с обходом 👇 Ищи в Telegram: @cloudy\n#cloudyvpn'
 
 
 def output_dir_for(root: str, source: str) -> str:
@@ -269,19 +268,20 @@ class RenderWorker(QObject):
                     'duration_90_150': 89.9 <= rendered['duration'] <= 150.1,
                     'vertical_9_16': rendered['width'] == 1080 and rendered['height'] == 1920,
                     'audio_present': rendered['has_audio'],
-                    'banner_count_expected': banner_data['banner_count'] == ((1 if rendered['duration'] < 120 else 2) if self.banner else 0),
+                    'banner_count_expected': banner_data['banner_count'] == banner_data.get('banner_expected', banner_data['banner_count']),
                     'banner_area_25_percent': banner_data.get('banner_area_passed', False),
                     'banner_aspect_ratio_preserved': banner_data.get('aspect_ratio_preserved', False),
                     'pause_trim_enabled': banner_data.get('pause_trim_enabled', False),
                     'framing_mode_valid': bool(banner_data.get('letterbox_enabled') or banner_data.get('speaker_tracking')),
                     'banner_audio_replaces_source': banner_data.get('banner_audio_replaces_source_audio', False) or not self.banner,
-                    'chroma_key_removed': banner_data.get('chroma_key_removed', False) or not self.banner,
+                    'banner_opaque': banner_data.get('banner_opaque', False) or not self.banner,
                 }
                 if meta:
                     parts = [meta['title'], meta['description'], ' '.join(meta['hashtags'])]
                 else:
                     parts = [clip.get('title') or '', clip.get('hook') or 'Интересный момент из видео.']
-                description = '\n\n'.join(p for p in parts if p) + ('\n\n' + AD_LINE if self.banner else '')
+                ad_text = (self.settings.get('ad_text') or '').strip()
+                description = '\n\n'.join(p for p in parts if p) + ('\n\n' + ad_text if self.banner and ad_text else '')
                 desc = out.with_suffix('.txt')
                 if self.settings.get('save_txt', False): desc.write_text(description, encoding='utf-8')
                 srt = out.with_suffix('.srt')
