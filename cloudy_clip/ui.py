@@ -514,6 +514,7 @@ class MainWindow(QMainWindow):
         self.scene_analysis.setChecked(True); ff.addRow(self.scene_analysis)
         lay.addWidget(frame)
         subs = QGroupBox('Субтитры'); sf = QFormLayout(subs)
+        self.sub_on = Switch('Субтитры в ролике'); self.sub_on.setChecked(True); sf.addRow(self.sub_on)
         self.sub_preset = QComboBox(); self.sub_preset.addItems(list(SUB_PRESETS)); self.sub_preset.currentTextChanged.connect(self.apply_preset); sf.addRow('Стиль', self.sub_preset)
         self.sub_font = QFontComboBox(); sf.addRow('Шрифт', self.sub_font)
         self.sub_size = QSpinBox(); self.sub_size.setRange(30, 130); sf.addRow('Размер', self.sub_size)
@@ -522,6 +523,7 @@ class MainWindow(QMainWindow):
         self.sub_upper = Switch('ЗАГЛАВНЫМИ БУКВАМИ'); sf.addRow(self.sub_upper)
         self.sub_nopunct = Switch('Без знаков препинания (вопросительный знак остаётся)'); self.sub_nopunct.setChecked(True); sf.addRow(self.sub_nopunct)
         self.srt = Switch('Сохранять субтитры отдельным файлом .srt (для загрузки на площадку)'); self.srt.setChecked(True); sf.addRow(self.srt)
+        self.sub_on.toggled.connect(self._sync_sub_controls)
         self.save_txt = Switch('Сохранять описание ролика отдельным файлом .txt рядом с роликом'); self.save_txt.setChecked(False); sf.addRow(self.save_txt)
         lay.addWidget(subs)
         music = QGroupBox('Музыка'); mf = QFormLayout(music)
@@ -552,7 +554,7 @@ class MainWindow(QMainWindow):
         h.addWidget(side_area)
         for sig in (self.background.currentIndexChanged, self.zoom.currentIndexChanged, self.sub_preset.currentIndexChanged,
                     self.sub_font.currentFontChanged, self.sub_size.valueChanged, self.sub_pos.currentIndexChanged,
-                    self.sub_color.currentIndexChanged, self.sub_upper.toggled, self.sub_nopunct.toggled, self.speaker_crop.toggled,
+                    self.sub_color.currentIndexChanged, self.sub_upper.toggled, self.sub_nopunct.toggled, self.sub_on.toggled, self.speaker_crop.toggled,
                     self.soft_follow.toggled, self.speaker_frame.currentIndexChanged):
             sig.connect(lambda *_: self.design_preview.request())
         self.tabs.addTab(page, 'Оформление')
@@ -661,7 +663,12 @@ class MainWindow(QMainWindow):
     def subtitle_style(self) -> dict:
         return {'preset': self.sub_preset.currentText(), 'font': self.sub_font.currentFont().family(), 'size': self.sub_size.value(),
                 'position': self.sub_pos.currentText(), 'active': ACTIVE_COLORS[self.sub_color.currentText()], 'upper': self.sub_upper.isChecked(),
-                'no_punct': self.sub_nopunct.isChecked()}
+                'no_punct': self.sub_nopunct.isChecked(), 'enabled': self.sub_on.isChecked()}
+
+    def _sync_sub_controls(self, *_):
+        on = self.sub_on.isChecked()
+        for w in (self.sub_preset, self.sub_font, self.sub_size, self.sub_pos, self.sub_color, self.sub_upper, self.sub_nopunct):
+            w.setEnabled(on)
 
     def sync_preview_speaker(self, on: bool, origin):
         for pane in (getattr(self, 'design_preview', None), getattr(self, 'select_preview', None)):
@@ -741,6 +748,8 @@ class MainWindow(QMainWindow):
         if color: self.sub_color.setCurrentText(color)
         if 'upper' in st: self.sub_upper.setChecked(bool(st['upper']))
         if 'no_punct' in st: self.sub_nopunct.setChecked(bool(st['no_punct']))
+        if 'enabled' in st: self.sub_on.setChecked(bool(st['enabled']))
+        self._sync_sub_controls()
         if ui.get('out_dir'): self.out_edit.setText(ui['out_dir'])
         self.music_on.setChecked(bool(ui.get('music_on', False)))
         if isinstance(ui.get('music_volume'), int): self.music_volume.setValue(ui['music_volume'])

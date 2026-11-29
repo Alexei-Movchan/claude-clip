@@ -134,6 +134,8 @@ def write_ass(path: str, words: list[dict], total: float, style: dict | None = N
     `words` must already be mapped to the final clip timeline (after pause removal,
     hook and ad insertion), so captions never drift and never show during ad breaks.
     """
+    if style and style.get('enabled') is False:
+        words = []          # subtitles switched off: an empty track, nothing is drawn
     st = subtitle_style(style)
     align, margin_v = SUB_POSITIONS.get(st['position'], SUB_POSITIONS['Низ'])
     primary, active = _ass_color(st['primary']), _ass_color(st['active'])
