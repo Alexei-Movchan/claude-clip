@@ -346,6 +346,44 @@ def _fmt(t: float) -> str:
     t = int(round(t)); return f'{t // 3600}:{t % 3600 // 60:02}:{t % 60:02}' if t >= 3600 else f'{t // 60}:{t % 60:02}'
 
 
+class DownloadWorker(QObject):
+    progress = Signal(float, str)
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, url: str, folder: str):
+        super().__init__(); self.url, self.folder = url, folder; self._cancel = False
+
+    def cancel(self): self._cancel = True
+
+    @Slot()
+    def run(self):
+        from .download import download
+        from .media import Cancelled
+        try:
+            self.done.emit(download(self.url, self.folder, lambda f, t: self.progress.emit(f, t), lambda: self._cancel))
+        except Cancelled:
+            self.failed.emit('cancelled')
+        except Exception as e:
+            self.failed.emit(f'{self.url}\n\n{e}')
+
+
+class DenoWorker(DownloadWorker):
+    def __init__(self):
+        super().__init__('', '')
+
+    @Slot()
+    def run(self):
+        from .download import install_deno
+        from .media import Cancelled
+        try:
+            install_deno(lambda f, t: self.progress.emit(f, t), lambda: self._cancel); self.done.emit('')
+        except Cancelled:
+            self.failed.emit('cancelled')
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle('Cloudy Clip Studio'); self.resize(1180, 820)
@@ -449,6 +487,21 @@ class MainWindow(QMainWindow):
     def _build_project_tab(self):
         open_btn = QPushButton('Открыть папку с роликами'); open_btn.setObjectName('ghost'); open_btn.clicked.connect(self.open_folder)
         page, lay = self._page('Новый проект', 'Длинное видео → серия вертикальных роликов с субтитрами', open_btn)
+        urow = QHBoxLayout(); urow.setSpacing(8)
+        self.url_edit = QLineEdit(); self.url_edit.setMinimumHeight(40)
+        self.url_edit.setPlaceholderText('Вставьте ссылку на видео: YouTube, VK, Rutube, TikTok… Можно несколько через пробел')
+        self.url_edit.returnPressed.connect(self.add_links)
+        self.url_btn = QPushButton('Скачать'); self.url_btn.setObjectName('soft'); self.url_btn.setMinimumHeight(40)
+        self.url_btn.clicked.connect(self.add_links)
+        urow.addWidget(self.url_edit, 1); urow.addWidget(self.url_btn); lay.addLayout(urow)
+        self.dl_box = QWidget(); dl = QHBoxLayout(self.dl_box); dl.setContentsMargins(0, 0, 0, 0); dl.setSpacing(10)
+        dlv = QVBoxLayout(); dlv.setSpacing(4)
+        self.dl_label = QLabel(''); self.dl_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.dl_bar = QProgressBar(); self.dl_bar.setRange(0, 1000)
+        dlv.addWidget(self.dl_label); dlv.addWidget(self.dl_bar); dl.addLayout(dlv, 1)
+        self.dl_cancel = QPushButton('Отменить'); self.dl_cancel.setObjectName('ghost'); self.dl_cancel.clicked.connect(self.cancel_downloads)
+        dl.addWidget(self.dl_cancel); self.dl_box.hide(); lay.addWidget(self.dl_box)
+        self.dl_queue: list[str] = []; self.dl_worker = None
         self.drop = DropZone(); self.drop.setMinimumHeight(210); self.drop.clicked.connect(self.pick_sources); lay.addWidget(self.drop)
         self.src_list = QListWidget(); self.src_list.setSpacing(4); self.src_list.setSelectionMode(QListWidget.NoSelection)
         self.src_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff); self.src_list.hide(); lay.addWidget(self.src_list)
@@ -910,12 +963,77 @@ class MainWindow(QMainWindow):
         self.add_sources(paths)
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls() and any(u.toLocalFile().lower().endswith(VIDEO_EXT) for u in e.mimeData().urls()):
+        md = e.mimeData()
+        if md.hasUrls() and any(u.toLocalFile().lower().endswith(VIDEO_EXT) or u.scheme() in ('http', 'https') for u in md.urls()):
+            e.acceptProposedAction()
+        elif md.hasText() and 'http' in md.text():
             e.acceptProposedAction()
 
     def dropEvent(self, e):
-        if self.add_sources([u.toLocalFile() for u in e.mimeData().urls()]):
-            self.tabs.setCurrentIndex(0)
+        md = e.mimeData()
+        links = [u.toString() for u in md.urls() if u.scheme() in ('http', 'https')] if md.hasUrls() else []
+        if not md.hasUrls() and md.hasText(): links = [md.text()]
+        files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md.hasUrls() else []
+        if files and self.add_sources(files): self.tabs.setCurrentIndex(0)
+        if links: self.tabs.setCurrentIndex(0); self.add_links(' '.join(links))
+
+    # ------------------------------------------------------------------ videos by link
+    def add_links(self, text: str | None = None):
+        from .download import find_urls
+        urls = find_urls(text if isinstance(text, str) else self.url_edit.text())
+        if not urls:
+            if not isinstance(text, str): QMessageBox.information(self, 'Ссылка', 'Вставьте ссылку на видео, которая начинается с http.')
+            return
+        self.url_edit.clear()
+        self.dl_queue.extend(u for u in urls if u not in self.dl_queue)
+        if self.dl_worker is None: self._next_download()
+
+    def _downloads_dir(self) -> str:
+        root = self.out_edit.text().strip() or str(Path.home() / 'Videos' / 'CloudyClipStudio')
+        return str(Path(root) / 'Скачанные видео')
+
+    def _next_download(self):
+        from . import download as D
+        if not self.dl_queue:
+            self.dl_worker = None; self.dl_box.hide(); return
+        url = self.dl_queue[0]
+        if D.is_youtube(url) and not D.deno_installed() and not getattr(self, '_deno_declined', False):
+            if QMessageBox.question(self, 'Компонент для YouTube', f'Для скачивания с YouTube нужен бесплатный компонент Deno (~{D.DENO_MB} МБ, '
+                                    'официальный релиз с GitHub). Скачать его один раз?') == QMessageBox.Yes:
+                self._start_download(DenoWorker(), 'Установка компонента для YouTube…'); return
+            self._deno_declined = True
+        self.dl_queue.pop(0)
+        left = f' (ещё в очереди: {len(self.dl_queue)})' if self.dl_queue else ''
+        self._start_download(DownloadWorker(url, self._downloads_dir()), f'Подключение…{left}')
+
+    def _start_download(self, worker, text: str):
+        self.dl_worker = worker
+        self.dl_box.show(); self.dl_bar.setValue(0); self.dl_label.setText(text)
+        th = QThread(); worker.moveToThread(th); th.started.connect(worker.run)
+        q = Qt.QueuedConnection
+        worker.progress.connect(self._dl_progress, q); worker.done.connect(self._dl_done, q); worker.failed.connect(self._dl_failed, q)
+        worker.done.connect(th.quit); worker.failed.connect(th.quit)
+        self._threads.append((th, worker)); th.start()
+
+    @Slot(float, str)
+    def _dl_progress(self, f: float, text: str):
+        self.dl_bar.setValue(int(f * 1000)); self.dl_label.setText(text)
+
+    @Slot(str)
+    def _dl_done(self, path: str):
+        if path and self.add_sources([path]): self._notify('Видео скачано', Path(path).name)
+        self._next_download()
+
+    @Slot(str)
+    def _dl_failed(self, err: str):
+        if isinstance(self.dl_worker, DenoWorker): self._deno_declined = True   # no endless asking; the download is still tried
+        if err != 'cancelled':
+            QMessageBox.warning(self, 'Не получилось скачать', err)
+        self._next_download()
+
+    def cancel_downloads(self):
+        self.dl_queue.clear()
+        if self.dl_worker is not None: self.dl_worker.cancel()
 
     def _add_source_card(self, path: str):
         info, ok = '', True
@@ -1000,6 +1118,8 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ processing flow
     def start_processing(self):
+        if self.dl_worker is not None or self.dl_queue:
+            QMessageBox.information(self, 'Идёт загрузка', 'Дождитесь, пока видео по ссылке скачается, — оно само появится в списке.'); return
         if not self.sources:
             QMessageBox.warning(self, 'Не хватает файлов', 'Добавьте хотя бы одно видео.'); return
         if self.use_banner.isChecked() and not (self.banner and Path(self.banner).exists()):
