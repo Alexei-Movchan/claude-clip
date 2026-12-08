@@ -2,7 +2,7 @@ from __future__ import annotations
 import json, os, time, traceback
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal, Slot
-from .media import (Cancelled, END_TAIL, probe, transcribe, ai_select, ai_metadata, render_clip, safe_name, scan_render_quality,
+from .media import (Cancelled, END_TAIL, action_clips, probe, transcribe, ai_select, ai_metadata, render_clip, safe_name, scan_render_quality,
                     set_encoder, analyze_scenes, HOOK_MAX)
 from .speaker import analyze_active_speaker, soft_follow_keyframes
 
@@ -120,7 +120,8 @@ class AnalyzeWorker(QObject):
             if self._cancel: raise RuntimeError('Обработка остановлена')
             self.eta.emit(-1.0)
             scenes = None
-            if self.settings.get('scene_analysis', True):
+            action_mode = bool(self.settings.get('action_mode'))
+            if self.settings.get('scene_analysis', True) or action_mode:
                 self.progress.emit(35, 'Анализ сцен: смены кадров, движение, заставки')
                 try:
                     scenes = analyze_scenes(self.source, str(data_dir_for(self.out_dir) / 'scenes.json'),
@@ -129,6 +130,7 @@ class AnalyzeWorker(QObject):
                     self.progress.emit(38, f'Анализ сцен не удался ({str(e)[:80]}) — продолжаю без него')
                     scenes = None
                 if self._cancel: raise RuntimeError('Обработка остановлена')
+            if scenes is not None: scenes['action_mode'] = action_mode
             self.progress.emit(38, 'Поиск лучших моментов (локальный AI)')
             ad_duration = banner_info['duration']
             target_max = target_max_seconds(ad_duration, self.settings.get('hook', True))
@@ -144,6 +146,7 @@ class AnalyzeWorker(QObject):
             # Trim long silent openings/endings when enough speech remains.
             speech_clips = []
             for c in clips:
+                if c.get('action'): speech_clips.append(c); continue
                 inside = [w for w in words if float(w['end']) > float(c['start']) and float(w['start']) < float(c['end'])]
                 if not inside: continue
                 st = float(c['start']); en = float(c['end'])
@@ -151,7 +154,15 @@ class AnalyzeWorker(QObject):
                 if en - inside[-1]['end'] > 2.5: en = min(en, float(inside[-1]['end']) + 0.35)
                 if en - st >= 90:
                     c['start'] = st; c['end'] = en; speech_clips.append(c)
-            clips = sorted(speech_clips or clips, key=lambda c: c.get('score', 0), reverse=True)
+            clips = speech_clips or clips
+            if action_mode and scenes:   # «Экшен»: fights and chases without talk become moments too
+                self.progress.emit(49, 'Поиск сцен боя и действия')
+                found = action_clips(words, scenes, 90, target_max,
+                                     taken=[c for c in clips if not str(c.get('reason', '')).startswith('Добор')])
+                if found:   # an action moment is better than an automatic «добор» clip on the same place
+                    clips = [c for c in clips if not (str(c.get('reason', '')).startswith('Добор')
+                                                      and any(_overlap(c, a) >= 0.3 for a in found))] + found
+            clips = sorted(clips, key=lambda c: c.get('score', 0), reverse=True)
             self.progress.emit(50, f'Найдено моментов: {len(clips)}')
             self.finished.emit({'source': self.source, 'out_dir': self.out_dir, 'words': words,
                                 'transcript': transcript, 'clips': clips, 'scenes': scenes})
@@ -172,6 +183,11 @@ def ai_options(settings: dict) -> dict:
     return out
 
 
+def _overlap(a: dict, b: dict) -> float:
+    inter = max(0.0, min(a['end'], b['end']) - max(a['start'], b['start']))
+    return inter / max(1.0, min(a['end'] - a['start'], b['end'] - b['start']))
+
+
 class RenderWorker(QObject):
     """Stage 2: metadata, speaker tracking, montage and checks for the chosen clips."""
     progress = Signal(int, str)
@@ -183,6 +199,7 @@ class RenderWorker(QObject):
                  scenes: dict | None = None):
         super().__init__(); self.source = source; self.banner = banner; self.out_dir = out_dir
         self.settings = settings; self.clips = clips; self.words = words; self.scenes = scenes
+        if scenes is not None: scenes['action_mode'] = bool(settings.get('action_mode'))   # also for moments restored later
         self._cancel = False
 
     def cancel(self): self._cancel = True

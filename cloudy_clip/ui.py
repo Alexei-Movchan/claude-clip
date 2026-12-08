@@ -518,6 +518,8 @@ class MainWindow(QMainWindow):
         self.fill_note.setText('Моменты от нейросети + добор из остального видео'); lv.addStretch()
         right = QFrame(); right.setObjectName('card'); rv = QVBoxLayout(right); rv.setContentsMargins(20, 14, 20, 14); rv.setSpacing(4)
         self.manual_pick = Switch('Выбрать моменты вручную перед монтажом'); self.manual_pick.setChecked(True); rv.addWidget(self.manual_pick)
+        self.action_mode = Switch('Режим «Экшен»: бои и сцены без слов не вырезаются и тоже становятся моментами')
+        self.action_mode.setToolTip('Для фильмов про драки, погони, спорт. Включает анализ сцен.'); rv.addWidget(self.action_mode)
         self.ai_desc = Switch('Название, описание и хэштеги через AI'); self.ai_desc.setChecked(True); rv.addWidget(self.ai_desc)
         self.use_banner = QCheckBox(right); self.use_banner.setChecked(True); self.use_banner.hide()  # set by the banner buttons
         self.more_btn = QPushButton('Дополнительно: модель, устройство, кодирование, папки  ›'); self.more_btn.setObjectName('link')
@@ -765,7 +767,8 @@ class MainWindow(QMainWindow):
                 'background': 'black' if self.background.currentIndex() == 1 else 'blur',
                 'hook': self.hook.isChecked(), 'punch_ins': self.punch.isChecked(), 'srt': self.srt.isChecked(),
                 'speaker_crop': self.speaker_crop.isChecked(), 'soft_follow': self.soft_follow.isChecked(),
-                'scene_analysis': self.scene_analysis.isChecked(), 'speaker_frame': self.speaker_frame_key(),
+                'scene_analysis': self.scene_analysis.isChecked() or self.action_mode.isChecked(), 'speaker_frame': self.speaker_frame_key(),
+                'action_mode': self.action_mode.isChecked(),
                 'fill_clips': self.fill_clips.currentIndex() == 0, 'save_txt': self.save_txt.isChecked(),
                 'ai_descriptions': self.ai_desc.isChecked(), 'manual_pick': self.manual_pick.isChecked(),
                 'subtitle_style': self.subtitle_style(),
@@ -793,7 +796,8 @@ class MainWindow(QMainWindow):
             if isinstance(ui.get(key), int): widget.setCurrentIndex(ui[key])
         for key, widget in (('manual_pick', self.manual_pick), ('ai_desc', self.ai_desc), ('hook', self.hook),
                             ('punch', self.punch), ('srt', self.srt), ('speaker_crop', self.speaker_crop),
-                            ('soft_follow', self.soft_follow), ('save_txt', self.save_txt), ('scene_analysis', self.scene_analysis)):
+                            ('soft_follow', self.soft_follow), ('save_txt', self.save_txt), ('scene_analysis', self.scene_analysis),
+                         ('action_mode', self.action_mode)):
             if key in ui: widget.setChecked(bool(ui[key]))
         st = ui.get('subtitles') or {}
         if st.get('preset') in SUB_PRESETS: self.sub_preset.setCurrentText(st['preset'])
@@ -857,7 +861,7 @@ class MainWindow(QMainWindow):
                     'manual_pick': self.manual_pick.isChecked(), 'ai_desc': self.ai_desc.isChecked(), 'hook': self.hook.isChecked(),
                     'punch': self.punch.isChecked(), 'srt': self.srt.isChecked(), 'subtitles': self.subtitle_style(),
                     'speaker_crop': self.speaker_crop.isChecked(), 'soft_follow': self.soft_follow.isChecked(),
-                    'scene_analysis': self.scene_analysis.isChecked(),
+                    'scene_analysis': self.scene_analysis.isChecked(), 'action_mode': self.action_mode.isChecked(),
                     'preview_speaker': self.design_preview.speaker.isChecked(),
                     'out_dir': self.out_edit.text().strip(), 'banner': self.banner, 'use_banner': self.use_banner.isChecked(),
                     'ad_text': self.ad_text.text(),

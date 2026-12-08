@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, re, shutil, subprocess, tempfile, urllib.request, urllib.error
+import json, math, os, re, shutil, subprocess, tempfile, urllib.request, urllib.error
 from pathlib import Path
 from typing import Any, Callable
 
@@ -381,11 +381,101 @@ def action_spans(scenes: dict | None, a: float, b: float) -> list[tuple[float, f
             if spans and t0 <= spans[-1][1] + 0.6: spans[-1][1] = max(spans[-1][1], t1)
             else: spans.append([t0, t1])
     out, total = [], 0.0
+    cap = 1e9 if scenes.get('action_mode') else ACTION_MAX   # «Экшен»: a fight is never shortened
     for x, y in spans:
         if y - x < 0.75: continue
-        y = min(y, x + ACTION_MAX - total)
+        y = min(y, x + cap - total)
         if y - x <= 0: break
         out.append((x, y)); total += y - x
+    return out
+
+
+ACTION_MIN_SCENE = 15.0   # «Экшен»: a stretch of movement this long without talk becomes a moment of its own
+
+
+def action_regions(scenes: dict | None, words: list[dict], min_len: float = ACTION_MIN_SCENE) -> list[tuple[float, float, float]]:
+    """Sustained action with little talk (fights, chases): [(start, end, intensity)], absolute seconds.
+
+    A second counts as action when the picture moves strongly or the editing is fast (2+ cuts around it);
+    up to 3 calm seconds inside are tolerated. Dialogue filmed with cuts is excluded by the share of speech.
+    """
+    if not scenes or not scenes.get('score'): return []
+    f = scenes.get('fps', SCENE_FPS); sc, lu = scenes['score'], scenes['luma']
+    act = max(ACTION_MIN, ACTION_X * _baseline(scenes))
+    secs = int(len(sc) / f)
+    speech = [0.0] * (secs + 1)
+    for w in words:
+        for k in range(max(0, int(w['start'])), min(secs, int(w['end'])) + 1):
+            speech[k] = 1.0
+    cuts = [0] * (secs + 1); mov = [0.0] * (secs + 1); dark = [False] * (secs + 1)
+    for k in range(secs):
+        vals = sc[int(k * f):int((k + 1) * f)]; lum = lu[int(k * f):int((k + 1) * f)]
+        if not vals: continue
+        cuts[k] = sum(1 for x in vals if x > SCENE_CUT)
+        calm = [x for x in vals if x <= SCENE_CUT]
+        mov[k] = sum(calm) / len(calm) if calm else act
+        dark[k] = sum(lum) / len(lum) < 20
+    active = [not dark[k] and (mov[k] >= act or sum(cuts[max(0, k - 1):k + 2]) >= 2) for k in range(secs)]
+    regions, k = [], 0
+    while k < secs:
+        if not active[k]: k += 1; continue
+        a = b = k; calm = 0; j = k + 1
+        while j < secs and calm <= 3:
+            if active[j]: b = j; calm = 0
+            else: calm += 1
+            j += 1
+        length = b + 1 - a
+        if length >= min_len:
+            share = sum(active[a:b + 1]) / length
+            talk = sum(speech[a:b + 1]) / length
+            if share >= 0.6 and talk <= 0.5:
+                regions.append((float(a), float(b + 1), sum(mov[a:b + 1]) / length / max(act, 1e-6)))
+        k = b + 1
+    return regions
+
+
+def action_clips(words: list[dict], scenes: dict, target_min: float, target_max: float,
+                 taken: list[dict] | None = None) -> list[dict]:
+    """Moments built around action scenes: the fight plus the talk that leads into it, played length in range."""
+    sents = annotate_boundaries(build_sentences(words, scenes=scenes), scenes)
+    taken = list(taken or [])
+    regions = action_regions(scenes, words)
+    duration = len(scenes['score']) / scenes.get('fps', SCENE_FPS)
+    cut_times = [i / scenes.get('fps', SCENE_FPS) for i, x in enumerate(scenes['score']) if x > SCENE_CUT]
+
+    def played(a: float, b: float) -> float:
+        return sum(y - x for x, y in plan_keep_ranges(words, a, b, min_duration=0.0, scenes=scenes))
+
+    pieces = []
+    for a, b, inten in regions:   # a very long fight is split at scene cuts into clips of a good length
+        n = max(1, math.ceil((b - a) / (target_max - 15)))
+        bounds = [a + (b - a) * i / n for i in range(n + 1)]
+        for i in range(1, n):
+            near = [c for c in cut_times if abs(c - bounds[i]) <= 6]
+            if near: bounds[i] = min(near, key=lambda c: abs(c - bounds[i]))
+        for i in range(n): pieces.append((bounds[i], bounds[i + 1], inten, i + 1, n))
+    out = []
+    for a, b, inten, part, parts in pieces:
+        starts = [(a, 2.0)] + [(s['start'], _b_before(sents, s['id'])) for s in sents if a - 90 <= s['start'] < a]
+        ends = [(min(duration, b + 1.0), 2.0)] + [(s['end'], s.get('b_after', 0.0)) for s in sents if b < s['end'] <= b + 45]
+        best = None
+        for st, bs in starts:
+            for en, be in ends:
+                if en - st > target_max * WALL_LIMIT: continue
+                length = played(st, en)
+                if not target_min <= length <= target_max: continue
+                # strong borders, and the talk right before the fight (lead-in) is welcome
+                score = bs + be + min(3.0, (a - st) / 15.0)
+                if best is None or score > best[0]: best = (score, st, en, length)
+        if best is None: continue
+        _, st, en, length = best
+        cand = {'start': round(st, 2), 'end': round(en, 2)}
+        if any(_overlap_ratio(cand, t) >= 0.5 for t in taken + out): continue
+        text = ' '.join(w['word'].strip() for w in words if st <= w['start'] < en)
+        name = 'Бой' if parts == 1 else f'Бой, часть {part}/{parts}'
+        out.append({**cand, 'score': round(min(95.0, 70.0 + 8.0 * inten), 1), 'title': f'{name} {_fmt_min(a)}',
+                    'reason': f'Экшен: {b - a:.0f} с действия без слов' + (', с разговором перед ним' if a - st > 8 else ''),
+                    'transcript': text, 'action': True, 'hook': ''})
     return out
 
 
@@ -747,7 +837,10 @@ def ai_select(words: list[dict], transcript: str, api_key: str = '', base_url: s
             if k:   # show the model where the video pauses or cuts to another scene: natural story borders
                 prev = chunk[k - 1]
                 marks = []
-                if prev['gap_after'] >= 2.5: marks.append(f"пауза {prev['gap_after']:.0f} с")
+                kept = (sum(y - x for x, y in action_spans(scenes, prev['end'], s_['start']))
+                        if scenes and scenes.get('action_mode') and prev['gap_after'] >= 2.5 else 0.0)
+                if kept >= 5: marks.append(f'{kept:.0f} с действия без слов (бой, движение)')
+                elif prev['gap_after'] >= 2.5: marks.append(f"пауза {prev['gap_after']:.0f} с")
                 if prev.get('cut_after'): marks.append('смена сцены')
                 if marks: out_lines.append('— ' + ', '.join(marks) + ' —')
             out_lines.append(f"{s_['id']}. [{s_['start']:.1f}-{s_['end']:.1f}] {s_['text']}")
@@ -764,6 +857,9 @@ def ai_select(words: list[dict], transcript: str, api_key: str = '', base_url: s
             f'Каждый фрагмент — непрерывный диапазон фраз от start_id до end_id длительностью от {target_min} до {target_max} секунд: '
             f'это примерно {p_lo}–{p_hi} фраз подряд. Используй номера фраз точно как в списке (от {chunk[0]["id"]} до {chunk[-1]["id"]}).\n'
             'Строки «— пауза … —» и «— смена сцены —» без номеров — это паузы и смены сцен в видео. '
+            + ('Строки «— … действия без слов —» — это драки и движение без разговора: они остаются в ролике и входят '
+               'в его длительность. Отличный фрагмент — разговор перед боем и сам бой целиком. '
+               if scenes and scenes.get('action_mode') else '') +
             'Фрагмент — законченная история или разговор целиком: начинай с начала разговора, заканчивай там, где он '
             'заканчивается (обычно перед длинной паузой или сменой сцены). НЕ обрывай фрагмент посреди диалога. '
             'Ищи истории, юмор, эмоции, неожиданные повороты, сильные мысли, интригу. Фрагменты не пересекаются. '
