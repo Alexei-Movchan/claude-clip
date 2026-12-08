@@ -1171,9 +1171,27 @@ def _graph_via_file(cmd: list[str], tmpdir: str) -> list[str]:
     return cmd[:i] + opt + cmd[i + 2:]
 
 
+def strip_chapters(path: str) -> bool:
+    """Remove chapters/tags a clip inherited from its source (stream copy, seconds). True if it was fixed."""
+    p = subprocess.run([which('ffprobe') or 'ffprobe', '-v', 'error', '-show_chapters', '-of', 'csv=p=0', path], capture_output=True, text=True, **NO_WINDOW)
+    if p.returncode != 0 or not p.stdout.strip(): return False
+    tmp = path + '.fix.mp4'
+    r = subprocess.run([ffmpeg_path(), '-v', 'error', '-y', '-i', path, '-map', '0', '-c', 'copy', '-map_metadata', '-1',
+                        '-map_chapters', '-1', '-movflags', '+faststart', tmp], capture_output=True, **NO_WINDOW)
+    if r.returncode != 0 or not os.path.exists(tmp):
+        try: os.remove(tmp)
+        except OSError: pass
+        return False
+    os.replace(tmp, path)
+    return True
+
+
 def _encode(head: list[str], tail: list[str], quality: int, duration: float = 0.0,
             progress: Callable[[float], None] | None = None) -> None:
     args, gpu = _vcodec(quality)
+    # Never carry the source's chapters and tags over: a BDRip's chapters run to the end of the film,
+    # and players then show a 2-minute clip as 1.5 hours with a black screen after the real end.
+    args = ['-map_metadata', '-1', '-map_chapters', '-1'] + args
     with tempfile.TemporaryDirectory(prefix='cloudy_graph_') as td:
         head = _graph_via_file(head, td)
         try:

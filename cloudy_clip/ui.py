@@ -384,6 +384,34 @@ class DenoWorker(DownloadWorker):
             self.failed.emit(str(e))
 
 
+class ChapterRepairWorker(QObject):
+    """One-time fix for clips made before 1.21.1: they carried the source film's chapters."""
+    done = Signal(int)
+    failed = Signal(str)
+
+    def __init__(self, roots: list[str]):
+        super().__init__(); self.roots = roots
+
+    @Slot()
+    def run(self):
+        from .media import strip_chapters
+        fixed, seen = 0, set()
+        try:
+            for root in self.roots:
+                if not os.path.isdir(root): continue
+                for dirpath, dirs, files in os.walk(root):
+                    if dirpath[len(root):].count(os.sep) >= 2: dirs[:] = []
+                    for f in files:
+                        full = os.path.join(dirpath, f)
+                        if f.startswith('Clip_') and f.lower().endswith('.mp4') and full not in seen:
+                            seen.add(full)
+                            try: fixed += strip_chapters(full)
+                            except Exception: pass
+            self.done.emit(fixed)
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle('Cloudy Clip Studio'); self.resize(1180, 820)
@@ -413,6 +441,7 @@ class MainWindow(QMainWindow):
         self._loading = False
         self._res_thumbs: dict[str, QPixmap] = {}
         self._load_session()
+        QTimer.singleShot(2500, self._repair_old_clips)
         self._wire_autosave()
         self.tray = QSystemTrayIcon(self.windowIcon(), self) if QSystemTrayIcon.isSystemTrayAvailable() else None
         self._t_start = None; self._eta = -1.0; self._eta_at = 0.0
@@ -991,6 +1020,22 @@ class MainWindow(QMainWindow):
         self.url_edit.clear()
         self.dl_queue.extend(u for u in urls if u not in self.dl_queue)
         if self.dl_worker is None: self._next_download()
+
+    def _repair_old_clips(self):
+        marker = Path.home() / '.cloudy_clip_chapters_fixed'
+        if marker.exists(): return
+        roots = {self.out_edit.text().strip() or str(Path.home() / 'Videos' / 'CloudyClipStudio')}
+        roots |= {str(Path(r['file']).parent.parent) for r in self.results}
+        w = ChapterRepairWorker(sorted(roots))
+        th = QThread(); w.moveToThread(th); th.started.connect(w.run)
+        w.done.connect(self._repaired, Qt.QueuedConnection); w.failed.connect(th.quit); w.done.connect(th.quit)
+        self._threads.append((th, w)); th.start()
+
+    @Slot(int)
+    def _repaired(self, n: int):
+        try: (Path.home() / '.cloudy_clip_chapters_fixed').write_text('1', encoding='utf-8')
+        except OSError: pass
+        if n: self.status.setText(f'Исправлены готовые ролики: {n} (убран «длинный чёрный хвост» из глав исходного фильма)')
 
     def _downloads_dir(self) -> str:
         root = self.out_edit.text().strip() or str(Path.home() / 'Videos' / 'CloudyClipStudio')

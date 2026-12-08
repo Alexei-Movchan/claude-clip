@@ -502,7 +502,7 @@ def enhance_segment(source: str, start: float, duration: float, out_path: str, o
             f.write(''.join(f"file '{s}'\n" for s in segs))
         tmp_out = out_path + '.part.mkv'
         _ffmpeg(['-f', 'concat', '-safe', '0', '-i', lst, '-ss', f'{start:.6f}', '-t', f'{total / fps:.6f}', '-i', source,
-                 '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'pcm_s16le', '-t', f'{total / fps:.6f}', tmp_out])
+                 '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '-1', '-map_chapters', '-1', '-c:v', 'copy', '-c:a', 'pcm_s16le', '-t', f'{total / fps:.6f}', tmp_out])
         os.replace(tmp_out, out_path)
     progress(1.0)
     return {'model': up.model, 'mode': opts.get('mode', 'balanced'), 'device': up.device[1],
@@ -587,7 +587,7 @@ def interpolate_video(path: str, out_path: str, opts: dict, progress: Callable[[
         lst = os.path.join(td, 'list.txt')
         with open(lst, 'w', encoding='utf-8') as f: f.write(''.join(f"file '{s}'\n" for s in segs))
         tmp = out_path + '.part.mp4'
-        _ffmpeg(['-f', 'concat', '-safe', '0', '-i', lst, '-i', path, '-map', '0:v:0', '-map', '1:a:0?', '-c', 'copy',
+        _ffmpeg(['-f', 'concat', '-safe', '0', '-i', lst, '-i', path, '-map', '0:v:0', '-map', '1:a:0?', '-map_metadata', '-1', '-map_chapters', '-1', '-c', 'copy',
                  '-t', f'{info["duration"]:.6f}', '-movflags', '+faststart', tmp])
         os.replace(tmp, out_path)
     progress(1.0)
